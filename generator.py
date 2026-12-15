@@ -7,6 +7,8 @@
 import datetime
 import json
 import os
+import re
+import warnings
 
 import export_parser as EP
 import ws_types as WS
@@ -71,8 +73,42 @@ def _en_skill_keys(text):
 
 def make_key(base, name):
     """sets.precast.WS + レデンサリュート → sets.precast.WS['レデンサリュート']"""
-    safe = name.replace('\\', '\\\\').replace("'", "\\'")
-    return "%s['%s']" % (base, safe)
+    return "%s[%s]" % (base, EP.lua_quote(name, "'"))
+
+
+LUA_KEYWORDS = {"and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in", "local", "nil",
+                "not", "or", "repeat", "return", "then", "true", "until", "while"}
+_LUA_IDENT = re.compile(r'[A-Za-z_][A-Za-z_0-9]*')
+
+
+def valid_set_path(path):
+    """セットのパス (sets.idle・sets.precast.WS['名前'] など) を確かめ、決まった書き方にして返す。正しくなければ None。
+    使えるのは sets のあとに .名前 (Lua の識別子) か ['文字列'] / ["文字列"] が 1 つ以上続く形だけ (式・呼び出し・数のキーは不可)。"""
+    if not isinstance(path, str) or not path.startswith("sets"):
+        return None
+    out = ["sets"]
+    i, n = 4, len(path)
+    while i < n:
+        c = path[i]
+        if c == ".":
+            m = _LUA_IDENT.match(path, i + 1)
+            if not m or m.group() in LUA_KEYWORDS:
+                return None
+            out.append("." + m.group())
+            i = m.end()
+        elif c == "[" and path[i + 1:i + 2] in ("'", '"'):
+            try:
+                s, j = EP.decode_string(path, i + 1)
+            except ValueError as ex:
+                warnings.warn(L("セット名の引用符内を読めません: ", "Invalid quoted set key: ") + str(ex), stacklevel=2)
+                return None
+            if j >= n or path[j] != "]" or not s or any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+                return None
+            out.append("[%s]" % EP.lua_quote(s, "'"))
+            i = j + 1
+        else:
+            return None
+    return "".join(out) if len(out) > 1 else None
 
 
 # Mote-Include が init で作る入れ物 (Mote-Include.lua 112〜124 行。自分で作らなくてよい)。sets.merit はキットが作る
@@ -100,6 +136,20 @@ def ammo_as_gear(job):
     return job not in WS.RANGED_JOBS
 
 
+def weapon_slots(job, weapons, separate_ammo):
+    """切り替えで管理する部位と、武器出力がオフでも着替える矢弾。"""
+    cycle = {slot for slot, items in (weapons or {}).items() if items}
+    if separate_ammo:
+        cycle.add("ammo")
+    keep = ("ammo",) if ammo_as_gear(job) and "ammo" not in cycle else ()
+    return cycle, keep
+
+
+def output_slot(slot, include_weapons, cycle_slots, keep_slots):
+    """Lua出力とFC計算で同じ部位を採用する。"""
+    return slot not in WEAPON_SLOTS or slot in keep_slots or (include_weapons and slot not in cycle_slots)
+
+
 def set_lines(path, items, include_weapons, base=None, cycle_slots=(), keep_slots=()):
     """1 つのセットを Lua の行にする。items は {スロット: Item}。
     base があれば、そのセットに重ねる (set_combine)。Mote-Include は個別の技のセット (sets.precast.CorsairRoll['…'] など) を
@@ -109,9 +159,9 @@ def set_lines(path, items, include_weapons, base=None, cycle_slots=(), keep_slot
         it = items.get(slot)
         if it is None:
             continue
-        if slot in WEAPON_SLOTS and slot not in keep_slots and (not include_weapons or slot in cycle_slots):
+        if not output_slot(slot, include_weapons, cycle_slots, keep_slots):
             continue
-        lines.append("        %s=%s," % (slot, it.raw))
+        lines.append("        %s=%s," % (slot, EP.item_lua(it)))
     if not lines:
         return []
     if base:
@@ -124,8 +174,8 @@ WEAPON_LABEL_EN = {"main": "Main", "sub": "Sub", "range": "Ranged"}
 
 
 def _lua_str(text):
-    """Lua の文字列 ("…") にする。"""
-    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    """Lua の文字列 ("…") にする (\\ と引用符をエスケープし、改行などの制御文字は \\ddd にする)。"""
+    return EP.lua_quote(text)
 
 
 def weapon_names(items):
@@ -154,7 +204,7 @@ def weapon_blocks(weapons):
         names = weapon_names(items)
         top.append("    %s = {" % slot)
         for n, it in zip(names, items):
-            top.append("        [%s] = %s," % (_lua_str(n), it.raw))
+            top.append("        [%s] = %s," % (_lua_str(n), EP.item_lua(it)))
         top.append("    },")
         setup.append(L("    -- %s の武器の選択肢 (//gs c cycle %s)" % (label, field),
                        "    -- %s weapon choices (//gs c cycle %s)" % (WEAPON_LABEL_EN[slot], field)))
@@ -223,7 +273,11 @@ def overlay_blocks(buffs, emitted, job=None, toggles=(), dual=(), status=(), low
             rows.append(b[:4] + ((b[4] if len(b) > 4 else "idle"), (b[5] if len(b) > 5 else "Magic")))
     active = [b[:4] for b in rows if b[4] == "idle"]
     # "both" は、行動を始めるときと行動中の両方 (詠唱時間と再詠唱時間の両方に効くもの・学者の電光石火の章など)
-    casts = {ph: [b[:4] + (b[5],) for b in rows if b[4] in (ph, "both")] for ph in ("precast", "midcast")}
+    casts = {ph: [(b[0], b[1], b[5]) for b in rows if b[4] in (ph, "both")] for ph in ("precast", "midcast")}
+    # 既存のアビリティ強化装備を残し、専用の着弾セットで指定した部位を優先する。
+    shot = _SC.SHOT_ENTRIES.get(job)
+    if shot and shot["path"] in emitted:
+        casts["midcast"].append((shot["path"], shot["buff_id"], "Ranged Attack"))
     merits = [p for p in sorted(emitted) if p.startswith(MERIT_BASE + ".")]
     toggles = list(toggles or [])
     # toggles の 1 行: (state の名前, 説明, セットのパス[, "melee" = 戦闘中だけ重ねる])
@@ -246,7 +300,9 @@ def overlay_blocks(buffs, emitted, job=None, toggles=(), dual=(), status=(), low
                   "local cast_gear = {precast = {}, midcast = {}}   -- {buff id, set, action type}"),
                 "local function cast_matches(kind, spell)",
                 "    if kind == 'WeaponSkill' then return spell.type == 'WeaponSkill' end",
-                "    if kind == 'Ranged Attack' then return spell.action_type == 'Ranged Attack' end",
+                "    if kind == 'Ranged Attack' then",
+                "        return spell.action_type == 'Ranged Attack' and spell.type ~= 'WeaponSkill' and spell.type ~= 'CorsairShot'",
+                "    end",
                 "    return spell.action_type == 'Magic' and spell.english ~= 'Impact'",
                 "end",
                 "local function equip_cast_gear(phase, spell)",
@@ -381,7 +437,7 @@ def _cast_reg(casts):
     for ph in ("precast", "midcast"):
         if casts.get(ph):
             reg.append(L("    -- 効果中に行動するときの装備の登録 (%s)" % ph, "    -- Register buff action gear (%s)" % ph))
-            for path, bid, en, ja, kind in casts[ph]:
+            for path, bid, kind in casts[ph]:
                 reg.append("    cast_gear.%s[#cast_gear.%s + 1] = {%d, %s, %s}" % (ph, ph, bid, path, _lua_str(kind)))
     return reg
 
@@ -566,10 +622,10 @@ def ammo_blocks(ammo, ws_ammo):
             "-- so you never fire it with a normal ranged attack. //gs c ammo equips the physical ammo."]) + ["local ammo = {"]
     for role, _label in AMMO_ROLES:
         if role in ammo:
-            top.append("    %s = %s," % (role, ammo[role].raw))
+            top.append("    %s = %s," % (role, EP.item_lua(ammo[role])))
     top += ["}", "local ws_ammo = {"]
     for en in sorted(ws_ammo):
-        top.append("    [%s] = %s," % (_lua_str(en), ws_ammo[en].raw))
+        top.append("    [%s] = %s," % (_lua_str(en), EP.item_lua(ws_ammo[en])))
     top += ["}", "local special_ammo = {"]
     for n in special:
         top.append("    [%s] = true," % _lua_str(n))
@@ -632,27 +688,61 @@ PET_TYPES = {"SMN": ("BloodPactRage", "BloodPactWard"), "BST": ("Monster",)}
 # 読めなかったデータの JSON の名前。画面が Lua を作ったあとに見て、警告を出す (黙ってセットの対応が消えないように)
 MISSING_DATA = set()
 _DATA_CACHE = {}
+# 読めたが、中身の一部の型が違ったデータの JSON: 名前 -> [どこが違ったか]。違った行は使わない (MISSING_DATA にも名前を残す)
+_DATA_ERRORS = {}
+DATA_ERRORS = _DATA_ERRORS
 
 
-def _load_data(name, key=None):
-    """キットと同じ場所の JSON を 1 度だけ読む。読めなければ MISSING_DATA に名前を残して {} を返す。"""
+def _valid_pet_moves(data):
+    """pet_moves.json: {ジョブ: [{en: 文字列, kind: 文字列, …}]}。違う行は除く。戻り値: (使う中身, 異常の説明)。"""
+    out, errs = {}, []
+    for job, rows in data.items():
+        if job.startswith("_"):
+            continue                  # _source などの説明
+        if not isinstance(rows, list):
+            errs.append("%s: not a list" % job)
+            continue
+        good = [r for r in rows if isinstance(r, dict) and isinstance(r.get("en"), str) and isinstance(r.get("kind"), str)]
+        if len(good) != len(rows):
+            errs.append("%s: %d bad row(s)" % (job, len(rows) - len(good)))
+        out[job] = good
+    return out, errs
+
+
+def _valid_str_map(data):
+    """blu_spells.json の spells: {英語名: 分類の名前}。文字列でない組は除く。"""
+    out = {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str)}
+    return out, (["%d bad row(s)" % (len(data) - len(out))] if len(out) != len(data) else [])
+
+
+def _load_data(name, key=None, validate=None):
+    """キットと同じ場所の JSON を 1 度だけ読む。読めなければ MISSING_DATA に名前を残して {} を返す。
+    validate があれば、中身の型を確かめ、違う行を除いたものを使う (違いがあれば、名前を MISSING_DATA・_DATA_ERRORS に残す)。"""
     if name not in _DATA_CACHE:
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
             data = data[key] if key else data
-            _DATA_CACHE[name] = data if isinstance(data, dict) else None   # 形が違うものも、読めなかったものとして扱う
+            if not isinstance(data, dict):
+                data = None               # 形が違うものも、読めなかったものとして扱う
+            elif validate:
+                data, errs = validate(data)
+                if errs:
+                    _DATA_ERRORS[name] = errs
+            _DATA_CACHE[name] = data
         except (OSError, ValueError, KeyError, TypeError):
             _DATA_CACHE[name] = None
     if _DATA_CACHE[name] is None:
         MISSING_DATA.add(name)
         return {}
+    if _DATA_ERRORS.get(name):
+        MISSING_DATA.add(name)
     return _DATA_CACHE[name]
 
 
 def _pet_moves():
-    return _load_data("pet_moves.json")
+    return _load_data("pet_moves.json", validate=_valid_pet_moves)
 
 
 def pet_map_rows(job, emitted):
@@ -681,7 +771,7 @@ def blu_map_rows(job, emitted):
     have = {c for c in BLU_SETS if "sets.midcast.%s" % c in emitted}
     if not have and "sets.midcast.BlueMagicAcc" not in emitted:
         return {}
-    data = _load_data("blu_spells.json", "spells")
+    data = _load_data("blu_spells.json", "spells", validate=_valid_str_map)
     if "sets.midcast.BlueMagicAcc" in emitted:
         have.add("BlueMagicAcc")
         data = dict(data, **{n: "BlueMagicAcc" for n in BLU_ACC_SPELLS})
@@ -1443,7 +1533,8 @@ def build_lua(job, assignments, include_weapons=False, title=None, aliases=None,
     (標準の Mote-Include は技の名前を英語で探し、日本語名に改造したものは日本語で探す。両方で動くようにする)。
     weapons: {main/sub/range: [Item, ...]}。あれば、//gs c cycle MainWeapons などで持ち替える仕組みを足す。
     buffs: [(sets.buff のセットのパス, バフ番号, 英語名, 日本語名)]。あれば、効果中ずっと着る装備を重ねる仕組みを足す。"""
-    used = {p: s for p, s in assignments.items() if s}
+    # パスは Lua の式としてそのまま書くので、決まった形 (valid_set_path) のものだけを出す
+    used = {p: s for p, s in assignments.items() if s and valid_set_path(p) == p}
     # バ系の魔法は強化魔法の装備に重ねるので、その後に出す
     order = sorted(used, key=lambda p: (_depth(p) + (1 if p == "sets.midcast.BarElement" else 0), p.endswith("]"),
                                         list(assignments).index(p)))
@@ -1469,10 +1560,7 @@ def build_lua(job, assignments, include_weapons=False, title=None, aliases=None,
     ammo_top, ammo_pre, ammo_after, ammo_setup, ammo_cmds = ammo_blocks(ammo, ws_ammo)
     out.extend(ammo_top)       # job_self_command より前に (local の ammo を使うため)
     # 武器の切り替えがあるスロットは、セットに入れない (Mote は cycle の後に装備を作り直すので、セットの武器で上書きされる)
-    cycle_slots = {slot for slot, items in (weapons or {}).items() if items}
-    if ammo_top:
-        cycle_slots.add("ammo")     # 矢弾は使い分けの仕組みで替えるので、セットには入れない
-    keep_slots = ("ammo",) if ammo_as_gear(job) and "ammo" not in cycle_slots else ()
+    cycle_slots, keep_slots = weapon_slots(job, weapons, ammo_top)
     def keep_for(path):
         if job == "BRD" and path in BRD_SONG_SETS:
             return keep_slots + ("range",)
@@ -1681,7 +1769,8 @@ def build_lua(job, assignments, include_weapons=False, title=None, aliases=None,
                 emitted.add(target)
         out.extend(lines)
     # 英語クライアント用の出力には、日本語名の別名を出さない
-    alias_lines = [] if is_en() else ["    %s = %s" % (a, target) for a, target in (aliases or {}).items() if target in emitted]
+    alias_lines = [] if is_en() else ["    %s = %s" % (a, target) for a, target in (aliases or {}).items()
+                                      if target in emitted and valid_set_path(a) == a]
     # 召喚士: 作っていないセットを、ほかのセットで代わりにする (作者の SMN_gear.lua と同じ組み方)
     if job == "SMN":
         for target, source, why, why_en in (

@@ -37,6 +37,16 @@ MERIT_HELP_EN = ("Gear that enhances a merit trait (Optimization, Fine-Tuning, e
 SPECIAL_SET_TITLES_EN = {"sets.Stormsurge": "Stormsurge feet (when casting storm spells)"}
 
 
+def _discard_partial(path, original):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        return
+    except OSError as ex:
+        raise OSError(L("%s。未完成ファイル %s の削除にも失敗: %s",
+                        "%s. Also failed to remove incomplete file %s: %s") % (original, path, ex)) from original
+
+
 def atomic_write(path, text, newline=None):
     """同じフォルダーの一時ファイルに書いてから置き換える。書き込みの途中で落ちても、今のファイルは空にならない。"""
     d = os.path.dirname(os.path.abspath(path))
@@ -52,12 +62,49 @@ def atomic_write(path, text, newline=None):
                 if i == 4:
                     raise
                 time.sleep(0.1)  # ウイルス対策・同期のソフトが、ほんの少しのあいだ置き換え先をつかんでいることがある
-    except BaseException:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+    except BaseException as ex:
+        _discard_partial(tmp, ex)
         raise
+
+
+# セットのパスの確かめ方 (生成する Lua の式に使うので、決まった形だけを受け付ける)
+valid_set_path = G.valid_set_path
+
+# Windows で、拡張子があっても使えないファイル名
+_RESERVED_NAMES = ({"CON", "PRN", "AUX", "NUL"} | {"COM%d" % i for i in range(1, 10)} | {"LPT%d" % i for i in range(1, 10)})
+BUFF_PHASES = ("idle", "precast", "midcast", "both")
+BUFF_KINDS = ("Magic", "WeaponSkill", "Ranged Attack")
+
+
+def safe_output_path(data_dir, filename):
+    """data_dir の直下の filename の、正規化した絶対パスを返す。フォルダーの外を指すもの (.. ・絶対パス・区切り文字・ドライブ)、
+    Windows の予約名 (CON・NUL・COM1 など)、末尾の点や空白、制御文字は ValueError。"""
+    if not isinstance(filename, str) or not filename or filename in (".", ".."):
+        raise ValueError(L("書き出すファイル名が空です。", "The output file name is empty."))
+    if (any(ch in filename for ch in '/\\:*?"<>|') or any(ord(ch) < 32 for ch in filename)
+            or filename.endswith((".", " ")) or os.path.isabs(filename)):
+        raise ValueError(L("書き出すファイル名 (%s) が使えません。", "The output file name (%s) can't be used.") % filename)
+    if filename.split(".")[0].strip().upper() in _RESERVED_NAMES:
+        raise ValueError(L("書き出すファイル名 (%s) は Windows の予約名です。", "The output file name (%s) is reserved by Windows.") % filename)
+    base = os.path.realpath(data_dir)
+    path = os.path.realpath(os.path.join(base, filename))
+    if os.path.normcase(os.path.dirname(path)) != os.path.normcase(base):
+        raise ValueError(L("書き出し先 (%s) が、選んだフォルダーの外です。", "The output (%s) is outside the chosen folder.") % path)
+    return path
+
+
+def _backup_path(data_dir, name, stamp):
+    """既存のファイルと重ならないバックアップの名前を決めて、空のファイルで確保する (同じ秒に何度出力しても、前の版を消さない)。"""
+    n = 1
+    while True:
+        cand = safe_output_path(data_dir, "%s.%s%s.bak" % (name, stamp, "" if n == 1 else "_%d" % n))
+        try:
+            with open(cand, "xb"):
+                return cand
+        except FileExistsError:
+            n += 1
+            if n > 1000:
+                raise OSError(L("バックアップの名前を決められませんでした。", "Couldn't pick a backup file name."))
 
 
 # インパクトを唱えられる胴 (res/items.lua 11363 トワイライトプリス・23799 クレパスクラプリス。
@@ -107,18 +154,34 @@ class JobData:
         self.ws_ammo = {}          # WS の英語名 -> Item  特殊弾 (その WS だけで使う弾)
         self.dummy_songs = None    # 吟遊詩人の下歌。未設定と、利用者が全曲外した状態を区別する
         self.three_stage = False   # ナイト: 3 段階の着替え (ファストキャスト → 詠唱中断 → 着弾の装備) を使うか
+        self.fc_state = "pending"  # auto: 計算値、manual: 手入力、pending: 未確定、legacy: 旧版の未確認値
         self.fast_cast = 0         # ナイト: 3 段階の着替えの計算に使う、装備のファストキャスト (%)
         self.pup_auto = False      # からくり士: オートマトンの技の装備を先に着る (自動の事前着替え) を入れるか
         self.auto_waist = False    # 精霊魔法で、属性帯 (八輪の帯) とオルペウスサッシュを自動で選ぶか
+
+    def fc_items(self, job, include, path):
+        cycle, keep = G.weapon_slots(job, self.weapons, self.ammo or self.ws_ammo)
+        return {s: it for s, it in self.assignments.get(path, {}).items()
+                if G.output_slot(s, include, cycle, keep)}
+
+    def fc_specs(self, job, include):
+        # ケアルの詠唱開始は通常に重ねるため、実際に異なる部位だけを比較する。
+        normal = {s: it.spec for s, it in self.fc_items(job, include, "sets.precast.FC").items()}
+        cure = self.fc_items(job, include, "sets.precast.FC.Cure") if job == "PLD" else {}
+        return normal, {s: it.spec for s, it in cure.items() if it.spec != normal.get(s)}
+
+    def check_fc_change(self, job, include, before):
+        if before != self.fc_specs(job, include):
+            self.fast_cast, self.fc_state = 0, "pending"
 
 
 class Project:
     def __init__(self, job="SMN"):
         self.job = job
-        self.include_weapons = False
+        self._include_weapons = False
         self.resdb = None          # 日本語名 → 英語名を引くための res (無くても動く)
-        self.load_warnings = []
         self._jobs = {}            # ジョブの略称 -> JobData
+        self.load_warnings = []    # 作業のファイルを読んだとき、確かめて外したもの (画面に出す)
 
     # --- ジョブ ---
     def _cur(self):
@@ -176,7 +239,11 @@ class Project:
                            or d.ammo or d.ws_ammo or d.dummy_songs))
 
     def has_changes(self, job):
-        return self.has_work(job)
+        """そのジョブに、割り当てなど (has_work) か、既定から変えた設定 (ファストキャスト・3 段階の着替え・からくり士の
+        自動の事前着替え・属性帯の自動選択・被強化の手動・効果中の装備) があるか。保存と、閉じるときの判定に使う。"""
+        d = self._jobs.get(job)
+        return bool(self.has_work(job) or (d and (d.buffs or d.received_manual or d.three_stage or d.fast_cast or d.fc_state != "pending"
+                                                  or d.pup_auto or d.auto_waist)))
 
     def set_resdb(self, resdb):
         self.resdb = resdb
@@ -239,19 +306,43 @@ class Project:
             return C.kind_help(JA_KIND)
         return L("技ごとの追加のセットです。", "A set added per skill.")
 
+    @property
+    def include_weapons(self):
+        return self._include_weapons
+
+    @include_weapons.setter
+    def include_weapons(self, value):
+        # 武器出力の設定は全ジョブで共通。
+        if value != self._include_weapons:
+            for job, data in self._jobs.items():
+                data.check_fc_change(job, value, data.fc_specs(job, self._include_weapons))
+            self._include_weapons = value
+
+    def fc_items(self, path="sets.precast.FC"):
+        return self._cur().fc_items(self.job, self.include_weapons, path)
+
+    @property
+    def cure_fc_differs(self):
+        return self.job == "PLD" and bool(self._cur().fc_specs(self.job, self.include_weapons)[1])
+
     # --- 割り当て ---
     def assign(self, path, items):
         """items: {slot: Item}。空なら割り当てを外す。"""
         if path.startswith(("weapons:", "ammo:")):
             return     # 武器の切り替えは add_weapon・矢弾は set_ammo / set_ws_ammo で足す
+        before = self._cur().fc_specs(self.job, self.include_weapons) if path in ("sets.precast.FC", "sets.precast.FC.Cure") else None
         if items:
             self.assignments[path] = dict(items)
         else:
             self.assignments.pop(path, None)
+        if before is not None:
+            self._cur().check_fc_change(self.job, self.include_weapons, before)
 
     def clear(self, path):
         if path.startswith("weapons:"):
+            before = self._cur().fc_specs(self.job, self.include_weapons)
             self.weapons.pop(path.split(":", 1)[1], None)
+            self._cur().check_fc_change(self.job, self.include_weapons, before)
             return
         if path.startswith("ammo:"):
             role = path.split(":", 1)[1]
@@ -260,7 +351,7 @@ class Project:
             else:
                 self._cur().ammo.pop(role, None)
             return
-        self.assignments.pop(path, None)
+        self.assign(path, {})
 
     def is_assigned(self, path):
         if path.startswith("weapons:"):
@@ -420,7 +511,9 @@ class Project:
         lst = self.weapons.setdefault(slot, [])
         if any(it.raw == item.raw for it in lst):
             return False
+        before = self._cur().fc_specs(self.job, self.include_weapons)
         lst.append(item)
+        self._cur().check_fc_change(self.job, self.include_weapons, before)
         return True
 
     # --- 矢弾 (狩人・コルセア) ---
@@ -455,14 +548,14 @@ class Project:
             self._cur().dummy_songs = None
             return
         if not isinstance(names, list):
-            self.load_warnings.append("BRD: dummy_songs: " + L("配列でないので読みません", "not a list, skipped"))
+            self._warn("BRD", "dummy_songs", L("配列でないので読みません", "not a list, skipped"))
             return
         songs = []
         for name in names:
             if isinstance(name, str):
                 name = name.strip(" ")
             if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9 '.-]*", name):
-                self.load_warnings.append("BRD: dummy_songs: " + L("不正な曲名を除きました", "skipped an invalid song name"))
+                self._warn("BRD", "dummy_songs", L("不正な曲名を除きました", "skipped an invalid song name"))
             elif name not in songs:
                 songs.append(name)
         if songs or not names:
@@ -495,14 +588,24 @@ class Project:
     def fast_cast(self):
         return self._cur().fast_cast
 
-    def set_fast_cast(self, value):
-        """装備のファストキャスト (%)。0〜100 の整数 (文字でもよい)。読めなければ 0。戻り値: 決まった値。"""
-        try:
-            n = int(str(value).strip())
-        except (TypeError, ValueError):
-            n = 0
-        self._cur().fast_cast = max(0, min(100, n))     # 上限 (80%) 超えも残す (無駄の知らせに使う。出力では 80 で切る)
-        return self._cur().fast_cast
+    @property
+    def fc_state(self):
+        return self._cur().fc_state
+
+    @property
+    def fc_confirmed(self):
+        return self.fc_state in ("auto", "manual")
+
+    def set_fast_cast(self, value, state="manual"):
+        text = str(value).strip()
+        if not re.fullmatch(r"\d{1,3}\s*[%％]?", text) or state not in ("auto", "manual", "pending", "legacy"):
+            raise ValueError(L("FCは0〜100の整数で入力してください。", "Enter a whole Fast Cast value from 0 to 100."))
+        n = int(text.rstrip("%％"))
+        if n > 100:
+            raise ValueError(L("FCは100以下で入力してください。", "Fast Cast must be 100 or less."))
+        self._cur().fast_cast = n
+        self._cur().fc_state = "pending" if state == "auto" and self.cure_fc_differs else state
+        return n
 
     # --- 出力 ---
     def _relocate_custom(self):
@@ -531,6 +634,9 @@ class Project:
 
     def to_lua(self):
         """今のジョブの内容だけを出力する。"""
+        if self.job == "PLD" and self.three_stage and not self.fc_confirmed:
+            raise ValueError(L("FCが未確定です。装備から再計算するか、確認した合計を入力してください。",
+                               "Fast Cast is unconfirmed. Recalculate or enter the verified total."))
         self._relocate_custom()
         order = [e["path"] for e in self.entries()]
         ordered = {}
@@ -555,14 +661,22 @@ class Project:
 
     def write_lua(self, data_dir):
         """data_dir/<ジョブ>.lua に書く。既にあれば、同じ場所にバックアップを取ってから。(path, backup または None) を返す。
-        Lua は先に全部作ってから書く (作る途中で失敗しても、今のファイルを空にしない)。"""
+        Lua は先に全部作ってから書く (作る途中で失敗しても、今のファイルを空にしない)。
+        ジョブが FF11 のジョブの略称でないとき・書き出し先が data_dir の外になるときは ValueError。
+        バックアップの名前は、既存のファイルと重ならないよう、同じ秒なら _2・_3 … を付ける。"""
+        if self.job not in C.ALL_JOBS:
+            raise ValueError(L("ジョブ (%s) が FF11 のジョブの略称ではありません。", "The job (%s) isn't an FFXI job code.") % self.job)
+        path = safe_output_path(data_dir, "%s.lua" % self.job)
         text = self.to_lua()
-        path = os.path.join(data_dir, "%s.lua" % self.job)
         backup = None
         if os.path.exists(path):
             stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup = os.path.join(data_dir, "%s.lua.%s.bak" % (self.job, stamp))
-            shutil.copy2(path, backup)
+            backup = _backup_path(data_dir, "%s.lua" % self.job, stamp)
+            try:
+                shutil.copy2(path, backup)
+            except BaseException as ex:
+                _discard_partial(backup, ex)
+                raise
         atomic_write(path, text, newline="\n")
         return path, backup
 
@@ -574,68 +688,210 @@ class Project:
                     weapons={slot: [it.raw for it in lst] for slot, lst in d.weapons.items() if lst},
                     lockstyle=d.lockstyle, received_manual=sorted(d.received_manual),
                     ammo={r: it.raw for r, it in d.ammo.items()}, ws_ammo={w: it.raw for w, it in d.ws_ammo.items()},
-                    three_stage=d.three_stage, fast_cast=d.fast_cast, pup_auto=d.pup_auto,
+                    three_stage=d.three_stage, fast_cast=d.fast_cast, fc_state=d.fc_state, pup_auto=d.pup_auto,
                     auto_waist=d.auto_waist,
                     **({"dummy_songs": d.dummy_songs} if d.dummy_songs is not None else {}))
 
     def to_json(self):
+        # 明示的な全解除は保存形式で区別する。空の曲リストだけでは作業ありにはしない。
         jobs = {job: self._job_to_dict(d) for job, d in self._jobs.items()
-                if any(d.assignments.values()) or d.custom or any(d.weapons.values()) or d.lockstyle
-                or d.ammo or d.ws_ammo or d.dummy_songs is not None}
+                if self.has_changes(job) or d.dummy_songs is not None}
         data = dict(version=2, job=self.job, include_weapons=self.include_weapons, jobs=jobs)
         return json.dumps(data, ensure_ascii=False, indent=1)
 
-    def _load_job(self, job, jd):
-        """1 ジョブぶんの辞書を、そのジョブの内容として読み込む。"""
+    def _warn(self, job, what, why):
+        self.load_warnings.append("%s: %s (%s)" % (job, what, why))
+
+    def _item(self, job, slot, raw, where):
+        """作業のファイルの装備 1 つを読む。許可していない式などで読めなければ、警告に残して None。"""
+        try:
+            return EP.Item(slot, None, raw)
+        except ValueError as ex:
+            self._warn(job, "%s %s" % (where, slot), str(ex))
+            return None
+
+    def _dict_field(self, job, jd, key):
+        v = jd.get(key, {})
+        if isinstance(v, dict):
+            return v
+        self._warn(job, key, L("辞書でないので読みません", "not an object, skipped"))
+        return {}
+
+    def _load_job(self, job, jd, weapons_valid):
+        """1 ジョブぶんの辞書を、そのジョブの内容として読み込む。中身の型・パス・装備の表記を確かめ、
+        正しくないものは読まずに load_warnings に残す (生成する Lua に式を入れない・型の違いで止まらない)。"""
+        if not isinstance(jd, dict):
+            self._warn(job, L("ジョブの内容", "job data"), L("辞書でないので読みません", "not an object, skipped"))
+            return
+        bad_path = L("セットのパスの形が正しくありません", "invalid set path")
         keep = self.job
         self.job = job
         try:
-            self.custom = [tuple(x) if len(x) >= 3 else (x[0], x[1], None) for x in jd.get("custom", [])]
-            if jd.get("lockstyle"):
-                self.set_lockstyle(jd.get("lockstyle"))
-            for name in jd.get("received_manual", []):
-                self.set_received_auto(name, False)
-            for p, b in jd.get("buffs", {}).items():
-                self._cur().buffs[p] = (int(b[0]), b[1], b[2], b[3] if len(b) > 3 else "idle", b[4] if len(b) > 4 else "Magic")
-            for p, items in jd.get("assignments", {}).items():
-                slot_items = {}
-                for slot, raw in items.items():
-                    found = EP.parse_entries("%s=%s" % (slot, raw))
-                    if found:
-                        slot_items[slot] = found[0]
-                if slot_items:
-                    self.assignments[p] = slot_items
-            for slot, raws in jd.get("weapons", {}).items():
-                for raw in raws:
-                    found = EP.parse_entries("%s=%s" % (slot, raw))
-                    if found:
-                        self.add_weapon(slot, found[0])
-            self._cur().three_stage = bool(jd.get("three_stage", False))
-            self._cur().pup_auto = bool(jd.get("pup_auto", False))
-            self._cur().auto_waist = bool(jd.get("auto_waist", False))
+            custom = []
+            raw_custom = jd.get("custom", [])
+            if not isinstance(raw_custom, list):
+                self._warn(job, "custom", L("配列でないので読みません", "not a list, skipped"))
+                raw_custom = []
+            for x in raw_custom:
+                if not isinstance(x, (list, tuple)) or len(x) < 2 or not isinstance(x[1], str):
+                    self._warn(job, "custom", L("形の違う行 (%r) を読みません", "skipped a malformed row (%r)") % (x,))
+                    continue
+                path = valid_set_path(x[0])
+                if path is None:
+                    self._warn(job, "custom %r" % (x[0],), bad_path)
+                    continue
+                alias = x[2] if len(x) >= 3 else None
+                if alias is not None:
+                    alias = valid_set_path(alias)
+                    if alias is None:
+                        self._warn(job, "custom alias %r" % (x[2],), bad_path)
+                custom.append((path, x[1], alias))
+            self.custom = custom
             if job == "BRD" and "dummy_songs" in jd:
                 self.set_dummy_songs(jd["dummy_songs"])
-            self.set_fast_cast(jd.get("fast_cast", 0))
-            for role, raw in jd.get("ammo", {}).items():
-                found = EP.parse_entries("ammo=%s" % raw)
-                if found:
-                    self.set_ammo(role, found[0])
-            for ws, raw in jd.get("ws_ammo", {}).items():
-                found = EP.parse_entries("ammo=%s" % raw)
-                if found:
-                    self.set_ws_ammo(ws, found[0])
+            if jd.get("lockstyle"):
+                if isinstance(jd["lockstyle"], (int, str)) and not isinstance(jd["lockstyle"], bool):
+                    self.set_lockstyle(jd["lockstyle"])
+                else:
+                    self._warn(job, "lockstyle", L("数でないので読みません", "not a number, skipped"))
+            names = jd.get("received_manual", [])
+            for name in names if isinstance(names, list) else []:
+                if isinstance(name, str) and G._LUA_IDENT.fullmatch(name):
+                    self.set_received_auto(name, False)
+                else:
+                    self._warn(job, "received_manual %r" % (name,), L("名前の形が正しくありません", "invalid name"))
+            for p, b in self._dict_field(job, jd, "buffs").items():
+                path = valid_set_path(p)
+                ok = (path is not None and isinstance(b, list) and 3 <= len(b) <= 5
+                      and not isinstance(b[0], bool) and isinstance(b[0], (int, str)) and str(b[0]).strip().isdigit()
+                      and isinstance(b[1], str) and isinstance(b[2], str)
+                      and not any(ord(ch) < 32 for ch in b[1] + b[2])
+                      and (len(b) < 4 or b[3] in BUFF_PHASES) and (len(b) < 5 or b[4] in BUFF_KINDS))
+                if not ok:
+                    self._warn(job, "buffs %r" % (p,), L("形の違う行を読みません", "skipped a malformed row"))
+                    continue
+                self._cur().buffs[path] = (int(str(b[0]).strip()), b[1], b[2], b[3] if len(b) > 3 else "idle",
+                                           b[4] if len(b) > 4 else "Magic")
+            # FCの根拠を復元できたかだけを追う。着弾装備などの警告では補正を消さない。
+            start = len(self.load_warnings)
+            assignments = self._dict_field(job, jd, "assignments")
+            fc_error = len(self.load_warnings) != start
+            if not weapons_valid and "fc_state" in jd:
+                self._warn(job, "include_weapons", L("武器出力の設定が不明です", "unknown weapon output setting"))
+                fc_error = True
+            for p, items in assignments.items():
+                fc_path = p.startswith("sets.precast.FC")
+                path = valid_set_path(p)
+                if path is None:
+                    self._warn(job, "assignments %r" % (p,), bad_path)
+                    fc_error |= fc_path
+                    continue
+                if not isinstance(items, dict):
+                    fc_error |= fc_path
+                    self._warn(job, "assignments %s" % path, L("辞書でないので読みません", "not an object, skipped"))
+                    continue
+                start = len(self.load_warnings)
+                slot_items = {}
+                for slot, raw in items.items():
+                    slot = EP.SLOT_ALIASES.get(slot, slot)
+                    if slot not in EP.SLOTS:
+                        self._warn(job, "assignments %s %r" % (path, slot), L("部位の名前が違います", "unknown slot"))
+                        continue
+                    it = self._item(job, slot, raw, path)
+                    if it is not None:
+                        slot_items[slot] = it
+                if fc_path and len(self.load_warnings) != start:
+                    fc_error = True
+                if slot_items:
+                    self.assignments[path] = slot_items
+            start = len(self.load_warnings)
+            for slot, raws in self._dict_field(job, jd, "weapons").items():
+                if slot not in ("main", "sub", "range") or not isinstance(raws, list):
+                    self._warn(job, "weapons %r" % (slot,), L("形の違う行を読みません", "skipped a malformed row"))
+                    continue
+                for raw in raws:
+                    it = self._item(job, slot, raw, "weapons")
+                    if it is not None:
+                        self.add_weapon(slot, it)
+            fc_error |= len(self.load_warnings) != start
+            for key in ("three_stage", "pup_auto", "auto_waist"):
+                v = jd.get(key, False)
+                if not isinstance(v, bool):
+                    self._warn(job, key, L("真偽値でないので、既定 (オフ) にします", "not true/false, using the default (off)"))
+                    v = False
+                setattr(self._cur(), key, v)
+            start = len(self.load_warnings)
+            roles = {r for r, _l in G.AMMO_ROLES}
+            for role, raw in self._dict_field(job, jd, "ammo").items():
+                if role not in roles:
+                    self._warn(job, "ammo %r" % (role,), L("矢弾の役目の名前が違います", "unknown ammo role"))
+                    continue
+                it = self._item(job, "ammo", raw, "ammo")
+                if it is not None:
+                    self.set_ammo(role, it)
+            for ws, raw in self._dict_field(job, jd, "ws_ammo").items():
+                if any(ord(ch) < 32 for ch in ws):
+                    self._warn(job, "ws_ammo %r" % (ws,), L("WS の名前の形が正しくありません", "invalid weapon skill name"))
+                    continue
+                it = self._item(job, "ammo", raw, "ws_ammo")
+                if it is not None:
+                    self.set_ws_ammo(ws, it)
+            fc_error |= len(self.load_warnings) != start
+            # 旧形式には入力元の記録がない。保存値は再確認まで参考値として残す。
+            fc = jd.get("fast_cast", 0)
+            state = jd.get("fc_state", "legacy" if fc else "pending")
+            if "fc_state" in jd:
+                for key in ("fast_cast", "assignments", "weapons", "ammo", "ws_ammo"):
+                    if key not in jd:
+                        self._warn(job, key, L("保存項目がありません", "missing saved field"))
+                        fc_error = True
+            if state == "auto" and not self.fc_items():
+                self._warn(job, "sets.precast.FC", L("計算対象の装備がありません", "no gear for automatic calculation"))
+                fc_error = True
+            try:
+                self.set_fast_cast(fc, state)
+            except ValueError as ex:
+                self._warn(job, "fast_cast", str(ex))
+                fc_error = True
+            if fc_error:
+                self._warn(job, "fast_cast", L("FCを復元できません。再計算か手入力が必要です",
+                                               "Cannot restore Fast Cast. Recalculate or enter the total"))
+                self.set_fast_cast(0, "pending")
         finally:
             self.job = keep
 
     @classmethod
     def from_json(cls, text):
+        """作業のファイルを読む。JSON でない・一番外側の形が違う・ジョブが FF11 のジョブの略称でないときは ValueError。
+        中の項目の型の違いや、許可していない式を含む装備・パスは読まずに load_warnings に残す。"""
         data = json.loads(text)
-        pr = cls(data.get("job", "SMN"))
-        pr.include_weapons = bool(data.get("include_weapons", False))
-        if "jobs" in data:
-            for job, jd in data["jobs"].items():
-                pr._load_job(job, jd)
-        else:
-            # 古い形式 (1 つのジョブだけ): そのジョブの内容として読む
-            pr._load_job(pr.job, data)
+        if not isinstance(data, dict):
+            raise ValueError(L("作業のファイルの形が違います (一番外側が辞書ではありません)。",
+                               "This isn't a work file (the top level isn't an object)."))
+        job = data.get("job", "SMN")
+        if job not in C.ALL_JOBS:
+            raise ValueError(L("ジョブ (%r) が FF11 のジョブの略称ではありません。", "The job (%r) isn't an FFXI job code.") % (job,))
+        pr = cls(job)
+        iw = data.get("include_weapons", False)
+        if not isinstance(iw, bool):
+            pr._warn(job, "include_weapons", L("真偽値でないので、既定 (オフ) にします", "not true/false, using the default (off)"))
+            iw = False
+        pr.include_weapons = iw
+        weapons_valid = isinstance(data.get("include_weapons"), bool)
+        try:
+            if "jobs" in data:
+                if not isinstance(data["jobs"], dict):
+                    raise ValueError(L("作業のファイルの形が違います (jobs が辞書ではありません)。",
+                                       "This isn't a work file (jobs isn't an object)."))
+                for j, jd in data["jobs"].items():
+                    if j not in C.ALL_JOBS:
+                        pr._warn(j, L("ジョブ", "job"), L("FF11 のジョブの略称でないので読みません", "not an FFXI job code, skipped"))
+                        continue
+                    pr._load_job(j, jd, weapons_valid)
+            else:
+                # 古い形式 (1 つのジョブだけ): そのジョブの内容として読む
+                pr._load_job(pr.job, data, weapons_valid)
+        except (TypeError, AttributeError, KeyError, IndexError) as ex:
+            # 確かめ漏れの型の違いでも、画面を止めずに「読めない作業」として知らせる
+            raise ValueError(L("作業のファイルの中身の形が違います (%s)。", "The work file has an unexpected shape (%s).") % ex)
         return pr

@@ -34,9 +34,9 @@ check([n for n, _ in lines] == [5, 6], "= が 2 つの行を 5・6 行目とし�
 check(lines and lines[0][1].startswith("ear1=="), "行の中身を添える (%s)" % lines[:1])
 
 # 2. 書き間違いの無いファイル・別名・空の装備・コメントでは知らせない
-ok = ('-- コメント ear1=="x"\n'
-      '--[[ 複数行の\n'
-      'コメント ]]\n'
+ok = ('-- ear1=="x"\n'
+      '--[[ a multi-line\n'
+      'comment ]]\n'
       'sets.exported={ main="Naegling", head="", ear1="Odnowa Earring +1",\n'
       '  ring2={ name="Gelatinous Ring +1", augments={"Path: A"} } }\n')
 check(EP.unread_lines(ok) == [], "正しいファイルでは何も知らせない (%s)" % EP.unread_lines(ok))
@@ -105,8 +105,9 @@ with tempfile.TemporaryDirectory() as d:
 # 13. 本物の export では、何も知らせない (誤って警告しないこと)。引数が無ければ、手元の export を読む
 paths = sys.argv[1:]
 if not paths:
-    import glob
-    paths = glob.glob(os.path.join(HERE, "..", "..", "GearSwap", "data", "export", "Pesan*.lua"))
+    sys.path.insert(0, HERE)
+    import _env
+    paths = [_env.EXPORT_ALL] if os.path.isfile(_env.EXPORT_ALL) else []
 for p in paths:
     u = EP.unread_lines(EP.read_file(p))
     check(u == [], "%s: 何も知らせない (%s)" % (os.path.basename(p), u[:3]))

@@ -7,6 +7,7 @@
 """
 import os
 import re
+import unicodedata
 
 from i18n import L
 
@@ -14,6 +15,7 @@ _ITEM = re.compile(r'^\s*\[(\d+)\]\s*=\s*\{id=\d+,en="((?:[^"\\]|\\.)*)",ja="((?
 _DESC = re.compile(r'^\s*\[(\d+)\]\s*=\s*\{id=\d+,en="((?:[^"\\]|\\.)*)"')
 _FC_DESC = re.compile(r'(?:\\")?Fast Cast(?:\\")?\s*\+(\d+)%')
 # 数値の無い書き方 (オルンミラトルクの Increases "Fast Cast" effect など)。値が分からないので、画面で知らせる
+_FC_RANGE = re.compile(r'Fast Cast(?:\\")?\s*\+\s*\d+\s*%?\s*[~〜–−-]\s*\d+\s*%')
 _FC_VAGUE = re.compile(r'(?:Increases|Enhances) (?:\\")?Fast Cast(?:\\")? effect')
 _FC_AUG = re.compile(r'"Fast Cast"\s*\+(\d+)')
 
@@ -21,15 +23,45 @@ _FC_AUG = re.compile(r'"Fast Cast"\s*\+(\d+)')
 # オルンミラトルク = +5%: 作者のナイトの FC セット (sets.precast.FC.value = 69) の合計と、ほかの装備の値 64% の差で確認 (2026-10-26)
 KNOWN_VAGUE = {"オルンミラトルク": 5, "orunmila's torque": 5}
 
+# https://wiki.ffo.jp/html/2367.html （リキャスト短縮からの推定値）
+_EARRING = {"ロケイシャスピアス", "loquac. earring", "loquacious earring"}
+# https://wiki.ffo.jp/html/33912.html に記載された強化段階のみ。素の性能にFCはない。
+_CAPE_RANKS = {1: 1, 5: 5, 6: 5, 15: 10}
+_CAPE_FC = re.compile(r'(?:"fast cast"|fast cast|ファストキャスト|fc)\s*\+\s*(\d{1,2})\s*%?')
+_CAPE_RANK = re.compile(r'(?:rank|ランク)\s*:?\s*(\d{1,2})(?:/rp:\d+)?')
+
+
+def _normalized(value):
+    return " ".join(unicodedata.normalize("NFKC", value).lower().split())
+
+
+def _cape_fc(spec):
+    # 装備照合用の文字列には書き戻さない。明示値とRankは同じ強化なので合算しない。
+    values = set()
+    for text in [*spec.get("augments", []), spec.get("augment", "")]:
+        text = _normalized(text)
+        explicit = _CAPE_FC.fullmatch(text)
+        rank = _CAPE_RANK.fullmatch(text)
+        if explicit:
+            values.add(int(explicit[1]))
+        elif rank and int(rank[1]) in _CAPE_RANKS:
+            values.add(_CAPE_RANKS[int(rank[1])])
+    if len(values) == 1:
+        value = values.pop()
+        if 1 <= value <= 10:
+            return value, False
+    return 0, True
+
+
 _cache = {}
 
 
 def _read(path):
-    try:
-        with open(path, "rb") as f:
-            return f.read().decode("utf-8", errors="replace")
-    except OSError:
-        return ""
+    with open(path, encoding="utf-8-sig") as f:
+        text = f.read()
+    if not text.strip():
+        raise ValueError(L("空の装備データ: ", "Empty item data: ") + path)
+    return text
 
 
 def _tables(res_dir):
@@ -42,32 +74,48 @@ def _tables(res_dir):
         if m:
             for nm in (m.group(3), m.group(2).lower()):
                 ids.setdefault(nm, []).append(int(m.group(1)))
-    fc = {}
+    fc, described = {}, set()
     for line in _read(os.path.join(res_dir, "item_descriptions.lua")).splitlines():
         m = _DESC.match(line)
         if m:
-            f = _FC_DESC.search(m.group(2))
-            if f:
+            described.add(int(m.group(1)))
+            desc = unicodedata.normalize("NFKC", m.group(2))
+            f = _FC_DESC.search(desc)
+            if _FC_RANGE.search(desc):
+                fc[int(m.group(1))] = None
+            elif f:
                 fc[int(m.group(1))] = int(f.group(1))
             elif _FC_VAGUE.search(m.group(2)):
                 fc[int(m.group(1))] = None
-    _cache[res_dir] = (ids, fc)
+    if not ids or not fc:
+        raise ValueError(L("装備名またはFC説明を読み取れません: ", "Cannot parse item names or Fast Cast descriptions: ") + str(res_dir))
+    _cache[res_dir] = (ids, fc, described)
     return _cache[res_dir]
 
 
 def item_fast_cast(res_dir, item):
     """装備 1 つ (export_parser.Item) のファストキャスト。戻り値: (性能 + オーグメントの %, 説明に数値の無いファストキャストがあるか)。"""
-    total = sum(int(x) for x in _FC_AUG.findall(item.raw or ""))
+    key = _normalized(item.name)
+    if key in _EARRING and not res_dir:
+        return 2, False
+    if key.replace(" ", "") in ("フィフォレケープ+1", "fifolletcape+1"):
+        return _cape_fc(item.spec)
+    total = 0 if key in _EARRING else sum(int(x) for x in _FC_AUG.findall(item.raw or ""))
     vague = False
     if res_dir:
-        ids, fc = _tables(res_dir)
+        ids, fc, described = _tables(res_dir)
         name = (item.name or "").strip()
+        if key in _EARRING:
+            name = "ロケイシャスピアス"
         found = ids.get(name) or ids.get(name.lower()) or []
+        vague = not found or any(i not in described for i in found)
         vals = [fc[i] for i in found if i in fc]
         nums = [v for v in vals if v is not None]
         known = KNOWN_VAGUE.get(name, KNOWN_VAGUE.get(name.lower()))
         if nums:
             total += max(nums)
+        elif key in _EARRING:
+            total += 2
         elif known is not None:
             total += known
         elif vals:
