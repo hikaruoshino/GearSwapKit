@@ -70,7 +70,9 @@ if job == "GEO" then
     check(S.idle.Pet == S.idle.Luopan, "羅盤がいるときの待機は sets.idle.Pet")
     env.buffactive["Entrust"] = true
     worn = {}
-    env.job_post_midcast({english = "Indi-Fury", target = {type = "PLAYER"}, action_type = "Magic", skill = "Geomancy"}, {}, nil, {})
+    local spell = {english = "Indi-Fury", target = {type = "PLAYER"}, action_type = "Magic", skill = "Geomancy"}
+    env.job_midcast(spell, "midcast", nil, {})
+    env.job_post_midcast(spell, "midcast", nil, {})
     check(worn.head == "エントラスト帽", "エントラスト中のインデで、エントラストの装備")
 end
 
@@ -88,9 +90,23 @@ if S.Sleep then
     env.player.equipment = {main = "元の剣", sub = "元の盾", range = "empty"}
     env.handle_equipping_gear = function() end
     worn = {}
+    if job == "GEO" then
+        -- 睡眠で着替えなかった部位は維持し、復帰用と睡眠用の装備を順番に反映する。
+        worn = env.player.equipment
+        env.buffactive["Sleep"] = true
+        env.equip = function(...)
+            for i = 1, select('#', ...) do
+                for k, v in pairs((select(i, ...))) do worn[k] = v end
+            end
+        end
+    end
     env.job_buff_change("Sleep", true, {})
     check(worn.main == "プライムソード" and worn.head == "フレンジーサリット", "睡眠でスリップの装備 (武器も)")
-    worn = {}
+    if job == "GEO" then
+        env.buffactive["Sleep"] = nil
+    else
+        worn = {}
+    end
     env.job_buff_change("Sleep", false, {})
     check(worn.main == "元の剣" and worn.sub == "元の盾", "起きたら元の武器に戻す")
     env.buffactive["Sleep"] = true
